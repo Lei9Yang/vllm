@@ -257,7 +257,7 @@ class CompletionRequestMixin(OpenAIBaseModel):
         input_val = data.get("input")
         if not isinstance(input_val, list) or len(input_val) == 0:
             return data
-        if isinstance(input_val[0], int):
+        if isinstance(input_val[0], (int, dict)):
             return data
         if len(input_val) > max_prompts:
             raise VLLMValidationError(

@@ -21,9 +21,11 @@ from pydantic import (
     WrapValidator,
     model_validator,
 )
+from typing_extensions import TypeIs
 
-from vllm import PoolingParams
+from vllm import PoolingParams, envs
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
+from vllm.exceptions import VLLMValidationError
 from vllm.outputs import PoolingRequestOutput
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.utils import random_uuid
@@ -91,6 +93,21 @@ class EmbeddingChatRequest(
         )
 
 
+def _is_sequence_not_str(value: Any) -> TypeIs[Sequence[Any]]:
+    return isinstance(value, Sequence) and not isinstance(
+        value, (str, bytes, bytearray)
+    )
+
+
+def _raise_list_length_error(field_name: str, length: int, max_prompts: int) -> None:
+    raise VLLMValidationError(
+        f"{field_name} list length {length} exceeds the maximum "
+        f"allowed count of {max_prompts}. To increase this limit, "
+        "set the VLLM_MAX_COMPLETION_PROMPTS environment variable.",
+        parameter=field_name,
+    )
+
+
 class EmbeddingBatchChatRequest(
     PoolingBasicRequestMixin,
     ChatRequestOptionsMixin,
@@ -106,6 +123,22 @@ class EmbeddingBatchChatRequest(
     messages: Sequence[
         Annotated[list[ChatCompletionMessageParam], Field(min_length=1)]
     ] = Field(..., min_length=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_messages_list_length(cls, data):
+        if not isinstance(data, dict):
+            return data
+        max_prompts = envs.VLLM_MAX_COMPLETION_PROMPTS
+        messages = data.get("messages")
+        if (
+            _is_sequence_not_str(messages)
+            and len(messages) > 0
+            and _is_sequence_not_str(messages[0])
+            and len(messages) > max_prompts
+        ):
+            _raise_list_length_error("messages", len(messages), max_prompts)
+        return data
 
     def to_pooling_params(self):
         return PoolingParams(
@@ -157,6 +190,14 @@ class EmbeddingBatchChatInputRequest(EmbeddingBatchChatRequest):
             return data
 
         input_data = data["input"]
+        max_prompts = envs.VLLM_MAX_COMPLETION_PROMPTS
+        if (
+            _is_sequence_not_str(input_data)
+            and len(input_data) > 0
+            and _is_sequence_not_str(input_data[0])
+            and len(input_data) > max_prompts
+        ):
+            _raise_list_length_error("input", len(input_data), max_prompts)
         if not _is_batched_chat_messages(input_data):
             return data
 
@@ -183,6 +224,18 @@ def _validate_embedding_request(data: Any, handler: ValidatorFunctionWrapHandler
     ):
         try:
             return EmbeddingCompletionRequest.model_validate(data)
+        except ValidationError:
+            pass
+    if (
+        isinstance(data, dict)
+        and "messages" in data
+        and "input" not in data
+        and _is_sequence_not_str(data["messages"])
+        and len(data["messages"]) > 0
+        and _is_sequence_not_str(data["messages"][0])
+    ):
+        try:
+            return EmbeddingBatchChatRequest.model_validate(data)
         except ValidationError:
             pass
     return handler(data)
@@ -289,6 +342,18 @@ class CohereEmbedRequest(MultimodalRequestMixin):
     embedding_types: list[CohereEmbeddingType] | None = None
     truncate: CohereTruncate = "END"
     max_tokens: int | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_input_list_length(cls, data):
+        if not isinstance(data, dict):
+            return data
+        max_prompts = envs.VLLM_MAX_COMPLETION_PROMPTS
+        for field_name in ("texts", "images", "inputs"):
+            value = data.get(field_name)
+            if _is_sequence_not_str(value) and len(value) > max_prompts:
+                _raise_list_length_error(field_name, len(value), max_prompts)
+        return data
 
     @model_validator(mode="after")
     def validate_input_fields(self):
